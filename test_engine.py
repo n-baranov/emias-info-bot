@@ -52,9 +52,9 @@ def test_slots_and_windows():
 
 
 def test_consecutive():
-    d = Doctor(resource_id=1, complex_resource_ids=[607237138], reception_type_id=2063,
-               surname="богачёва", full_name="Богачёва А.В.", speciality_name="", lpu_name="")
-    mk = lambda a, b: (d, Slot(start=a, end=b, complex_resource_id=607237138))
+    d = Doctor(resource_id=1, complex_resource_ids=[123456789], reception_type_id=2063,
+               surname="тестова", full_name="Тестова А.Б.", speciality_name="", lpu_name="")
+    mk = lambda a, b: (d, Slot(start=a, end=b, complex_resource_id=123456789))
     free = [mk("2026-12-08T16:36:00+03:00", "2026-12-08T16:48:00+03:00"),
             mk("2026-12-08T16:48:00+03:00", "2026-12-08T17:00:00+03:00"),
             mk("2026-12-08T17:12:00+03:00", "2026-12-08T17:24:00+03:00")]
@@ -71,7 +71,7 @@ def test_shift_target():
     spec = Specialty(code="200", name="Участковый врач", purpose_code=350, purpose_id=88,
                      lpu_type_ids=[39, 40, 62, 68, 70])
     appts = [
-        {"id": 1, "enableShift": True, "toDoctor": {"specialityName": "Врач-педиатр участковый", "doctorFio": "Козлова О.В."}},
+        {"id": 1, "enableShift": True, "toDoctor": {"specialityName": "Врач-педиатр участковый", "doctorFio": "Иванова И.И."}},
     ]
     t = shift_target(appts, spec)
     assert t and t["id"] == 1
