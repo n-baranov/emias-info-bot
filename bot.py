@@ -298,7 +298,7 @@ class EmiasBot:
 
         # диалог входа в mos.ru: телефон -> пароль
         if cid in self.login_dialog:
-            await self._handle_login_input(update, text)
+            await self._handle_login_input(update, ctx, text)
             return
 
         # SMS-код для уже запущенного логина
@@ -339,7 +339,7 @@ class EmiasBot:
         else:
             await update.effective_message.reply_text("Используйте кнопки меню или /start.")
 
-    async def _handle_login_input(self, update: Update, text: str):
+    async def _handle_login_input(self, update: Update, ctx, text: str):
         cid = update.effective_chat.id
         d = self.login_dialog.get(cid)
         if not d:
@@ -353,14 +353,26 @@ class EmiasBot:
                 return
             d["phone"] = phone
             d["step"] = "password"
-            await update.effective_message.reply_text("🔑 Введите пароль mos.ru:")
+            sent = await update.effective_message.reply_text("🔑 Введите пароль mos.ru:")
+            d["prompt_msg_id"] = sent.message_id
         elif d["step"] == "password":
             d["password"] = text
             phone = d["phone"]
+            prompt_msg_id = d.get("prompt_msg_id")
             self.login_dialog.pop(cid, None)
             self.login.start(phone=phone, password=text)
-            await update.effective_message.reply_text(
-                "⏳ Выполняю вход… Если придёт SMS-код — пришлите его сюда (только цифры)."
+            # удаляем из переписки сообщение с паролем и сам промпт
+            try:
+                await update.effective_message.delete()
+            except Exception as e:
+                log.warning("не удалось удалить сообщение с паролем: %s", e)
+            if prompt_msg_id:
+                try:
+                    await ctx.bot.delete_message(cid, prompt_msg_id)
+                except Exception as e:
+                    log.warning("не удалось удалить промпт входа: %s", e)
+            await ctx.bot.send_message(
+                cid, "⏳ Выполняю вход… Если придёт SMS-код — пришлите его сюда (только цифры)."
             )
 
     def _parse_single_day(self, text: str):
