@@ -1,0 +1,20 @@
+{
+  "bot_token": "PASTE_TELEGRAM_BOT_TOKEN",
+  "whitelist": [111111111, 222222222],
+  "mosru_login": "79160000000",
+  "mosru_password": "",
+  "children": [
+    {"key": "child1", "name": "Ребёнок 1", "oms": "0000000000000000", "birth": "2000-01-01"},
+    {"key": "child2", "name": "Ребёнок 2", "oms": "0000000000000000", "birth": "2000-01-01"}
+  ],
+  "poll_interval_sec": 60,
+  "dry_run": true,
+  "proxy": "socks5h://127.0.0.1:1080",
+  "tunnel": {
+    "host": "RU_SERVER_IP_OR_HOST",
+    "port": 22,
+    "user": "SSH_USER_ON_RU_SERVER",
+    "local_port": 1080
+  },
+  "token_path": "tokens.json"
+}

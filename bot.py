@@ -1,0 +1,627 @@
+"""Telegram-бот: whitelist, /start /stop, диалог выбора и запуск записи."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import queue
+import re
+import threading
+from datetime import datetime, timedelta
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+    ContextTypes, filters,
+)
+
+from emias import EmiasClient, EmiasError
+from engine import (
+    Specialty, Doctor, Slot,
+    build_specialities, resolve_doctors, free_slots_for_doctors,
+    find_consecutive_pair, list_existing, shift_target, execute_action, fmt_slot,
+)
+from auth import sudir_login
+
+log = logging.getLogger("bot")
+
+# кнопки меню
+BTN_BOTH = "👶 Обоих"
+BTN_CONFIRM = "✅ Подтвердить"
+BTN_CANCEL = "❌ Отмена"
+BTN_ANY_DOCTOR = "Любой врач"
+
+
+class LoginManager:
+    def __init__(self, client: EmiasClient, config):
+        self.client = client
+        self.config = config
+        self._sms = queue.Queue()
+        self.events = queue.Queue()  # уведомления для Telegram (ok/err)
+        self.thread = None
+        self.active = False
+        self.last_error = None
+        self.phone = None
+        self.password = None
+
+    def start(self, phone=None, password=None):
+        if self.active or self.client.has_tokens():
+            return
+        self.phone = phone or self.config.get("mosru_login")
+        self.password = password if password is not None else self.config.get("mosru_password")
+        self.active = True
+        self.last_error = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            code = sudir_login(
+                self.phone, self.password,
+                sms_provider=lambda: self._sms.get(),
+                proxy=self.config.get("proxy"),
+            )
+            self.client.exchange_code(code)
+            self.events.put("✅ Вход в ЕМИАС выполнен. Нажмите /start, чтобы записаться.")
+            log.info("логин в ЕМИАС выполнен")
+        except Exception as e:
+            self.last_error = e
+            self.events.put(f"⚠️ Вход не удался: {e}\nПопробуйте /login ещё раз.")
+            log.exception("логин не удался")
+        finally:
+            self.active = False
+
+    def provide_sms(self, code: str):
+        self._sms.put(code)
+
+
+class EmiasBot:
+    def __init__(self, client: EmiasClient, config):
+        self.client = client
+        self.config = config
+        self.login = LoginManager(client, config)
+        self.states: dict[int, dict] = {}        # chat_id -> диалоговое состояние
+        self.missions: dict[int, dict] = {}      # chat_id -> ожидание второго слота
+        self.login_dialog: dict[int, dict] = {}  # chat_id -> шаг входа (phone/password)
+
+    # ---------- whitelist ----------
+    def allowed(self, update: Update) -> bool:
+        uid = update.effective_user.id if update.effective_user else None
+        return uid in self.config.whitelist
+
+    # ---------- хелперы ----------
+    def child_buttons(self):
+        kids = self.config.children
+        rows = []
+        if len(kids) == 2:
+            rows.append([InlineKeyboardButton(f"👶 {kids[0]['name']}", callback_data=f"child:{kids[0]['key']}"),
+                         InlineKeyboardButton(f"👶 {kids[1]['name']}", callback_data=f"child:{kids[1]['key']}")])
+            rows.append([InlineKeyboardButton(BTN_BOTH, callback_data="child:both")])
+        else:
+            for k in kids:
+                rows.append([InlineKeyboardButton(f"👶 {k['name']}", callback_data=f"child:{k['key']}")])
+        return InlineKeyboardMarkup(rows)
+
+    def specialty_buttons(self, specs: list[Specialty]):
+        rows = []
+        for i in range(0, len(specs), 2):
+            row = [InlineKeyboardButton(s.name, callback_data=f"spec:{s.code}") for s in specs[i:i+2]]
+            rows.append(row)
+        return InlineKeyboardMarkup(rows)
+
+    def doctor_buttons(self, doctors: list[Doctor], selected: set[str] | None = None):
+        selected = selected or set()
+        surnames = sorted({d.full_name for d in doctors if d.full_name})
+        rows = []
+        for i in range(0, len(surnames), 2):
+            row = []
+            for n in surnames[i:i+2]:
+                label = ("✅ " if n.split()[0].lower() in selected else "") + n
+                row.append(InlineKeyboardButton(label, callback_data=f"doc:{n}"))
+            rows.append(row)
+        rows.append([InlineKeyboardButton(BTN_ANY_DOCTOR, callback_data="doc:any"),
+                     InlineKeyboardButton("✅ Выбрать этих", callback_data="doc:done")])
+        return InlineKeyboardMarkup(rows)
+
+    def yesno_buttons(self):
+        return InlineKeyboardMarkup([[InlineKeyboardButton(BTN_CONFIRM, callback_data="confirm:yes"),
+                                      InlineKeyboardButton(BTN_CANCEL, callback_data="confirm:no")]])
+
+    async def send(self, update: Update, text: str, keyboard=None):
+        if update.callback_query:
+            await update.callback_query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+
+    def _child_obj(self, key: str) -> dict:
+        return self.config.child(key)
+
+    # ---------- команды ----------
+    async def cmd_start(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.allowed(update):
+            return
+        cid = update.effective_chat.id
+        if not self.client.has_tokens():
+            self.client.clear_tokens()
+            self.login_dialog[cid] = {"step": "phone"}
+            default = self.config.get("mosru_login") or "—"
+            await update.effective_message.reply_text(
+                f"🔐 Для работы нужен вход в mos.ru.\n"
+                f"Введите номер телефона (или «-», чтобы использовать {default}):"
+            )
+            return
+        self.states[cid] = {"step": "child", "mission": {}}
+        await update.effective_message.reply_text(
+            "👋 Кого записать?", reply_markup=self.child_buttons()
+        )
+
+    async def cmd_stop(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.allowed(update):
+            return
+        cid = update.effective_chat.id
+        self.states.pop(cid, None)
+        self.missions.pop(cid, None)
+        await update.effective_message.reply_text("⏹ Остановлено. Текущая задача отменена.")
+
+    async def cmd_status(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.allowed(update):
+            return
+        cid = update.effective_chat.id
+        lines = []
+        lines.append(f"Токен ЕМИАС: {'есть' if self.client.has_tokens() else 'нет (нужен вход)'}")
+        lines.append(f"Интервал проверки слотов: {self.config.poll_interval_sec} с")
+        m = self.missions.get(cid)
+        if m:
+            names = ", ".join(self._child_obj(k)["name"] for k in m["children"])
+            dr = m["day_from"][8:10] + "." + m["day_from"][5:7]
+            if m["day_to"] != m["day_from"]:
+                dr += "–" + m["day_to"][8:10] + "." + m["day_to"][5:7]
+            wins = ", ".join(f"{a}-{b}" for a, b in m["windows"])
+            booked = ", ".join(self._child_obj(k)["name"] for k in m["booked"]) or "никто"
+            lines.append(f"🔎 Ищу для: {names}")
+            lines.append(f"Даты: {dr}; окна: {wins}")
+            lines.append(f"Уже записано: {booked}")
+            lines.append(f"Жду подтверждения переноса: {'да' if m.get('pending_plan') else 'нет'}")
+        else:
+            lines.append("Активных задач поиска нет")
+        st = self.states.get(cid, {}).get("step")
+        if st:
+            lines.append(f"Шаг диалога: {st}")
+        await update.effective_message.reply_text("\n".join(lines))
+
+    async def cmd_login(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.allowed(update):
+            return
+        self.client.clear_tokens()
+        cid = update.effective_chat.id
+        self.login_dialog[cid] = {"step": "phone"}
+        default = self.config.get("mosru_login") or "—"
+        await update.effective_message.reply_text(
+            f"🔐 Введите номер телефона mos.ru (или «-», чтобы использовать {default}):"
+        )
+
+    # ---------- callback (кнопки) ----------
+    async def on_callback(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.allowed(update):
+            return
+        q = update.callback_query
+        await q.answer()
+        data = q.data
+        log.info("callback user=%s data=%r", update.effective_user.id, data)
+        cid = update.effective_chat.id
+        if data.startswith("poll:"):
+            await self._on_poll_confirm(update, ctx, data.split(":", 1)[1])
+            return
+        st = self.states.get(cid)
+        if not st:
+            await q.edit_message_text("Нажмите /start")
+            return
+
+        if data.startswith("child:"):
+            await self._on_child(update, st, data.split(":", 1)[1])
+        elif data.startswith("spec:"):
+            await self._on_specialty(update, st, data.split(":", 1)[1])
+        elif data.startswith("doc:"):
+            await self._on_doctor(update, st, data.split(":", 1)[1])
+
+    async def _on_child(self, update, st, val):
+        kids = self.config.children
+        if val == "both":
+            keys = [k["key"] for k in kids]
+        else:
+            keys = [val]
+        st["mission"]["children"] = keys
+        # загрузить специальности
+        child = self._child_obj(keys[0])
+        try:
+            purposes = self.client.get_purposes(child["oms"], child["birth"])
+            specs = build_specialities(purposes)
+        except EmiasError as e:
+            await self.send(update, f"⚠️ Ошибка загрузки специальностей: {e}")
+            self.states.pop(update.effective_chat.id, None)
+            return
+        st["mission"]["specs"] = specs
+        st["step"] = "specialty"
+        await self.send(update, "🩺 Выберите специальность:", keyboard=self.specialty_buttons(specs))
+
+    async def _on_specialty(self, update, st, code):
+        specs = st["mission"]["specs"]
+        spec = next((s for s in specs if s.code == code), None)
+        if not spec:
+            return
+        st["mission"]["specialty"] = spec
+        # врачи
+        children = [self._child_obj(k) for k in st["mission"]["children"]]
+        try:
+            doctors, conflicts = resolve_doctors(self.client, children, spec)
+        except EmiasError as e:
+            await self.send(update, f"⚠️ Ошибка загрузки врачей: {e}")
+            return
+        st["mission"]["doctors"] = doctors
+        st["mission"]["conflicts"] = conflicts
+        if not doctors:
+            await self.send(update, "😔 По этой специальности нет доступных врачей.")
+            return
+        st["step"] = "doctor"
+        await self.send(update, "👨‍⚕️ Выберите врача (можно несколько фамилий на следующих шагах):",
+                        keyboard=self.doctor_buttons(doctors))
+
+    async def _on_doctor(self, update, st, val):
+        surnames = st["mission"].get("surnames", [])
+        if val == "any":
+            st["mission"]["surnames"] = []
+            st["step"] = "day"
+            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):")
+            return
+        if val == "done":
+            st["step"] = "day"
+            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):")
+            return
+        # val = полное ФИО; берём фамилию (первое слово) и переключаем выбор
+        surname = val.split()[0].lower()
+        if surname in surnames:
+            surnames.remove(surname)
+        else:
+            surnames.append(surname)
+        st["mission"]["surnames"] = surnames
+        doctors = st["mission"].get("doctors", [])
+        await self.send(update, "👨‍⚕️ Выберите одного или нескольких врачей (повторный тап снимает выбор):",
+                        keyboard=self.doctor_buttons(doctors, set(surnames)))
+
+    # ---------- текст ----------
+    async def on_text(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        if not self.allowed(update):
+            return
+        cid = update.effective_chat.id
+        text = (update.effective_message.text or "").strip()
+        log.info("text user=%s text=%r", update.effective_user.id, text[:120])
+
+        # диалог входа в mos.ru: телефон -> пароль
+        if cid in self.login_dialog:
+            await self._handle_login_input(update, text)
+            return
+
+        # SMS-код для уже запущенного логина
+        if self.login.active and re.fullmatch(r"\d{4,6}", text):
+            self.login.provide_sms(text)
+            await update.effective_message.reply_text("Код принят, вхожу…")
+            return
+
+        st = self.states.get(cid)
+        if not st:
+            await update.effective_message.reply_text("Нажмите /start, чтобы начать.")
+            return
+
+        step = st.get("step")
+        if step == "day":
+            days = self._parse_days(text)
+            if not days:
+                await update.effective_message.reply_text(
+                    "Не понял дату. Формат: ДД.ММ.ГГГГ или диапазон ДД.ММ.ГГГГ-ДД.ММ.ГГГГ "
+                    "(например 2.12.2026 или 2.12.2026-4.12.2026)."
+                )
+                return
+            st["mission"]["days"] = days
+            st["step"] = "windows"
+            await update.effective_message.reply_text(
+                "⏰ Укажите 1–2 временных окна через запятую.\n"
+                "Форматы: 09:00-11:00, 15:00-17:00   |   16.30-20.00   |   1630-2000"
+            )
+        elif step == "windows":
+            windows = self._parse_windows(text)
+            if not windows:
+                await update.effective_message.reply_text(
+                    "Формат: 1–2 интервала через запятую (ЧЧ:ММ-ЧЧ:ММ, ЧЧ.ММ-ЧЧ.ММ или ЧЧММ-ЧЧММ)."
+                )
+                return
+            st["mission"]["windows"] = windows
+            await self._run_plan(update, ctx, st)
+        else:
+            await update.effective_message.reply_text("Используйте кнопки меню или /start.")
+
+    async def _handle_login_input(self, update: Update, text: str):
+        cid = update.effective_chat.id
+        d = self.login_dialog.get(cid)
+        if not d:
+            return
+        if d["step"] == "phone":
+            phone = text.strip()
+            if phone in ("", "-", "ок", "ok"):
+                phone = self.config.get("mosru_login") or ""
+            if not re.fullmatch(r"\d{10,12}", phone or ""):
+                await update.effective_message.reply_text("Введите номер телефона (10–12 цифр):")
+                return
+            d["phone"] = phone
+            d["step"] = "password"
+            await update.effective_message.reply_text("🔑 Введите пароль mos.ru:")
+        elif d["step"] == "password":
+            d["password"] = text
+            phone = d["phone"]
+            self.login_dialog.pop(cid, None)
+            self.login.start(phone=phone, password=text)
+            await update.effective_message.reply_text(
+                "⏳ Выполняю вход… Если придёт SMS-код — пришлите его сюда (только цифры)."
+            )
+
+    def _parse_single_day(self, text: str):
+        m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?", text)
+        if not m:
+            return None
+        d, mo = int(m.group(1)), int(m.group(2))
+        y = int(m.group(3)) if m.group(3) else datetime.now().year
+        if y < 100:
+            y += 2000
+        try:
+            dt = datetime(y, mo, d)
+        except ValueError:
+            return None
+        if m.group(3) is None and dt.date() < datetime.now().date():
+            dt = datetime(y + 1, mo, d)
+        return dt.date()
+
+    def _parse_days(self, text: str):
+        """День или диапазон: ДД.ММ.ГГГГ либо ДД.ММ.ГГГГ-ДД.ММ.ГГГГ. Возвращает (date_from, date_to)."""
+        parts = [p.strip() for p in text.split("-") if p.strip()]
+        if not (1 <= len(parts) <= 2):
+            return None
+        days = [self._parse_single_day(p) for p in parts]
+        if any(d is None for d in days):
+            return None
+        if len(days) == 1:
+            return (days[0], days[0])
+        d1, d2 = days
+        if d2 < d1:
+            d1, d2 = d2, d1
+        return (d1, d2)
+
+    def _parse_time_range(self, s: str):
+        mm = re.fullmatch(r"(\d{1,2})[:.](\d{2})\s*-\s*(\d{1,2})[:.](\d{2})", s)
+        if mm:
+            h1, m1, h2, m2 = map(int, mm.groups())
+        else:
+            mm = re.fullmatch(r"(\d{3,4})\s*-\s*(\d{3,4})", s)
+            if not mm:
+                return None
+            a, b = mm.groups()
+            h1, m1 = int(a.zfill(4)[:2]), int(a.zfill(4)[2:])
+            h2, m2 = int(b.zfill(4)[:2]), int(b.zfill(4)[2:])
+        if not (0 <= h1 < 24 and 0 <= h2 < 24 and 0 <= m1 < 60 and 0 <= m2 < 60):
+            return None
+        return (f"{h1:02d}:{m1:02d}", f"{h2:02d}:{m2:02d}")
+
+    def _parse_windows(self, text: str) -> list[tuple[str, str]] | None:
+        parts = [p.strip() for p in text.split(",") if p.strip()]
+        if not (1 <= len(parts) <= 2):
+            return None
+        out = []
+        for p in parts:
+            r = self._parse_time_range(p)
+            if not r:
+                return None
+            out.append(r)
+        return out
+
+    # ---------- миссия и поллинг ----------
+    async def _run_plan(self, update, ctx, st):
+        cid = update.effective_chat.id
+        m = st["mission"]
+        spec: Specialty = m["specialty"]
+        children = [self._child_obj(k) for k in m["children"]]
+        surnames = m.get("surnames") or []
+        day_from, day_to = m["days"]
+        windows = m["windows"]
+
+        doctors = [d for d in m["doctors"] if (not surnames) or d.surname in surnames]
+        conflicts = dict(m["conflicts"])
+
+        # id записи для переноса (для конфликтующих детей)
+        shift_ids = {}
+        for c in children:
+            if conflicts.get(c["key"]):
+                appts = list_existing(self.client, c)
+                tgt = shift_target(appts, spec)
+                if tgt:
+                    shift_ids[c["key"]] = tgt.get("id")
+                else:
+                    conflicts[c["key"]] = False
+
+        mission = {
+            "children": [c["key"] for c in children],
+            "specialty": spec,
+            "doctors": doctors,
+            "day_from": day_from.strftime("%Y-%m-%d"),
+            "day_to": day_to.strftime("%Y-%m-%d"),
+            "windows": windows,
+            "conflicts": conflicts,
+            "shift_ids": shift_ids,
+            "booked": {},
+            "pending_plan": None,
+        }
+        self.missions[cid] = mission
+        self.states.pop(cid, None)
+
+        names = ", ".join(c["name"] for c in children)
+        dr = day_from.strftime("%d.%m") if day_from == day_to else f"{day_from.strftime('%d.%m')}–{day_to.strftime('%d.%m')}"
+        doc_names = ", ".join(d.full_name for d in doctors) or "любой"
+        wins = ", ".join(f"{a}-{b}" for a, b in windows)
+        await update.effective_message.reply_text(
+            f"🔎 Ищу свободные слоты для: {names}\n"
+            f"👨‍⚕️ Врач: {doc_names}\n"
+            f"📅 {dr} | окна: {wins}\n"
+            f"⏳ Проверяю раз в {self.config.poll_interval_sec} с — сообщу, как найду."
+        )
+        await self._poll_mission(ctx, cid, mission)
+
+    def _mk_action(self, child_key, doc, slot, m):
+        kind = "shift" if m["conflicts"].get(child_key) else "create"
+        return {"child_key": child_key, "doctor": doc, "slot": slot, "kind": kind,
+                "appointment_id": m["shift_ids"].get(child_key)}
+
+    def _fmt_slot(self, slot):
+        d = slot.start[:10]
+        return f"{d[8:10]}.{d[5:7]} {fmt_slot(slot)}"
+
+    async def _poll_mission(self, ctx, cid, m):
+        spec = m["specialty"]
+        children = [self._child_obj(k) for k in m["children"]]
+        remaining = [c for c in children if c["key"] not in m["booked"]]
+        if not remaining:
+            self.missions.pop(cid, None)
+            return
+
+        first = remaining[0]
+        appt_id = m["shift_ids"].get(first["key"]) if m["conflicts"].get(first["key"]) else None
+        free = free_slots_for_doctors(self.client, first, m["doctors"], m["day_from"], m["day_to"],
+                                      m["windows"], spec.purpose_id, appt_id)
+        log.info("poll mission %s: remaining=%s, free=%d",
+                 cid, [c["key"] for c in remaining], len(free))
+        if not free:
+            return  # продолжаем искать (молча)
+
+        if len(remaining) == 2:
+            pair = find_consecutive_pair(free)
+            if pair:
+                doc, s1, s2 = pair
+                await self._execute_or_confirm(ctx, cid, m, [
+                    self._mk_action(remaining[0]["key"], doc, s1, m),
+                    self._mk_action(remaining[1]["key"], doc, s2, m),
+                ])
+            else:
+                # один слот на двоих — записываем одного (без конфликта, если есть)
+                doc, slot = free[0]
+                child = next((c for c in remaining if not m["conflicts"].get(c["key"])), remaining[0])
+                await self._execute_or_confirm(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)])
+            return
+
+        # один оставшийся ребёнок
+        child = remaining[0]
+        if m["booked"]:
+            sibling_slot = next(iter(m["booked"].values()))
+            adjacent = [x for x in free if x[1].start == sibling_slot.end or x[1].end == sibling_slot.start]
+            if adjacent:
+                doc, slot = adjacent[0]
+                await self._execute_or_confirm(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)])
+            else:
+                doc, slot = free[0]
+                await self._ask_confirm_slot(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)],
+                                             note="слот есть, но не рядом с уже записанным")
+        else:
+            doc, slot = free[0]
+            await self._execute_or_confirm(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)])
+
+    async def _execute_or_confirm(self, ctx, cid, m, actions):
+        if any(a["kind"] == "shift" for a in actions):
+            await self._ask_confirm_slot(ctx, cid, m, actions)
+        else:
+            await self._execute_actions(ctx, cid, m, actions)
+
+    async def _ask_confirm_slot(self, ctx, cid, m, actions, note=None):
+        m["pending_plan"] = actions
+        lines = []
+        for a in actions:
+            c = self._child_obj(a["child_key"])
+            tag = "ПЕРЕНОС" if a["kind"] == "shift" else "запись"
+            lines.append(f"• {c['name']}: {tag} → {a['doctor'].full_name} {self._fmt_slot(a['slot'])}")
+        extra = f"\n\nℹ️ {note}" if note else ""
+        await ctx.bot.send_message(cid, "⚠️ Подтвердите:\n" + "\n".join(lines) + extra,
+                                   reply_markup=self.poll_confirm_buttons(), parse_mode=ParseMode.HTML)
+
+    async def _execute_actions(self, ctx, cid, m, actions):
+        dry = self.config.dry_run
+        spec = m["specialty"]
+        results = []
+        for a in actions:
+            c = self._child_obj(a["child_key"])
+            results.append(execute_action(self.client, c, spec, a["doctor"], a["slot"], a["kind"],
+                                          a.get("appointment_id"), dry))
+            m["booked"][a["child_key"]] = a["slot"]
+        m["pending_plan"] = None
+        if set(m["booked"]) >= set(m["children"]):
+            self.missions.pop(cid, None)
+            await ctx.bot.send_message(cid, "✅ Готово:\n" + "\n".join(f"• {r}" for r in results),
+                                       parse_mode=ParseMode.HTML)
+        else:
+            rest = [self._child_obj(k)["name"] for k in m["children"] if k not in m["booked"]]
+            await ctx.bot.send_message(cid, "✅ " + "\n".join(f"• {r}" for r in results) +
+                                       f"\n⏳ Продолжаю искать для: {', '.join(rest)}.",
+                                       parse_mode=ParseMode.HTML)
+
+    # ---------- поллинг ----------
+    async def poll_missions(self, ctx: ContextTypes.DEFAULT_TYPE):
+        for cid, m in list(self.missions.items()):
+            if m.get("pending_plan"):
+                continue  # ждём подтверждения
+            try:
+                await self._poll_mission(ctx, cid, m)
+            except Exception:
+                log.exception("poll mission %s", cid)
+
+    def poll_confirm_buttons(self):
+        return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Подтвердить", callback_data="poll:yes"),
+                                      InlineKeyboardButton("❌ Отмена", callback_data="poll:no")]])
+
+    async def _on_poll_confirm(self, update, ctx, val):
+        cid = update.effective_chat.id
+        m = self.missions.get(cid)
+        if not m:
+            await update.callback_query.answer("Нет активной задачи")
+            return
+        plan = m.get("pending_plan")
+        if val != "yes" or not plan:
+            m["pending_plan"] = None
+            await update.callback_query.edit_message_text("⏳ Продолжаю искать…")
+            return
+        m["pending_plan"] = None
+        await update.callback_query.edit_message_text("⏳ Выполняю…")
+        await self._execute_actions(ctx, cid, m, plan)
+
+
+    async def watch_login_events(self, ctx: ContextTypes.DEFAULT_TYPE):
+        """Отправляет пользователю уведомления о завершении входа (ok/err)."""
+        while True:
+            try:
+                msg = self.login.events.get_nowait()
+            except queue.Empty:
+                break
+            for uid in self.config.whitelist:
+                try:
+                    await ctx.bot.send_message(uid, msg)
+                except Exception as e:
+                    log.warning("не удалось уведомить %s: %s", uid, e)
+
+
+# ---------- сборка приложения ----------
+def build_application(client: EmiasClient, config) -> Application:
+    bot = EmiasBot(client, config)
+    app = Application.builder().token(config.bot_token).build()
+    app.add_handler(CommandHandler("start", bot.cmd_start))
+    app.add_handler(CommandHandler("stop", bot.cmd_stop))
+    app.add_handler(CommandHandler("status", bot.cmd_status))
+    app.add_handler(CommandHandler("login", bot.cmd_login))
+    app.add_handler(CallbackQueryHandler(bot.on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bot.on_text))
+    job_queue = app.job_queue
+    job_queue.run_repeating(bot.poll_missions, interval=config.poll_interval_sec, first=10)
+    job_queue.run_repeating(bot.watch_login_events, interval=3, first=1)
+    app.bot_data["emias_bot"] = bot
+    return app

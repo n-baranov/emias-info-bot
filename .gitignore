@@ -1,0 +1,15 @@
+config.json
+tokens.json
+acctok.txt
+.venv/
+__pycache__/
+*.pyc
+bot.log
+bot.pid
+socks-tunnel.log
+
+# отладочные скрипты с тестовыми/реальными данными
+smoke_test.py
+verify.py
+mk_tokens.py
+diag*.py
