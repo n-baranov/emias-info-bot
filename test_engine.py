@@ -1,5 +1,5 @@
 """Юнит-тесты чистых функций движка (без сети)."""
-from engine import (build_specialities, parse_slots, slot_in_windows,
+from engine import (build_specialities, parse_slots, slot_in_windows, slot_in_range,
                     find_consecutive_pair, shift_target, Slot, Doctor, Specialty)
 
 PURPOSES = {"payload": [
@@ -80,9 +80,20 @@ def test_shift_target():
     print("test_shift_target OK")
 
 
+def test_slot_in_range():
+    s0412 = Slot(start="2026-12-04T09:00:00+03:00", end="2026-12-04T09:12:00+03:00", complex_resource_id=1)
+    s1112 = Slot(start="2026-12-11T09:00:00+03:00", end="2026-12-11T09:12:00+03:00", complex_resource_id=1)
+    assert slot_in_range(s0412, "2026-12-04", "2026-12-04") is True
+    assert slot_in_range(s1112, "2026-12-04", "2026-12-04") is False
+    assert slot_in_range(s1112, "2026-12-04", "2026-12-11") is True
+    assert slot_in_range(s0412, "2026-12-05", "2026-12-11") is False
+    print("test_slot_in_range OK")
+
+
 if __name__ == "__main__":
     test_specialities()
     test_slots_and_windows()
     test_consecutive()
     test_shift_target()
+    test_slot_in_range()
     print("ALL OK")

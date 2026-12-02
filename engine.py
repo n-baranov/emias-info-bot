@@ -137,6 +137,12 @@ def slot_in_windows(slot: Slot, windows: list[tuple[str, str]]) -> bool:
     return False
 
 
+def slot_in_range(slot: Slot, date_from: str, date_to: str) -> bool:
+    """True, если дата слота (YYYY-MM-DD) в диапазоне [date_from, date_to]."""
+    d = slot.start[:10]
+    return date_from <= d <= date_to
+
+
 def get_doctor_slots(client: EmiasClient, child: dict, doctor: Doctor, date_from: str,
                      date_to: str, inquiry_purpose_id=None, appointment_id=None) -> list[Slot]:
     slots: list[Slot] = []
@@ -155,11 +161,17 @@ def get_doctor_slots(client: EmiasClient, child: dict, doctor: Doctor, date_from
 
 def free_slots_for_doctors(client, child, doctors, date_from, date_to, windows,
                            inquiry_purpose_id, appointment_id=None) -> list[tuple[Doctor, Slot]]:
-    """Возвращает [(doctor, slot)] свободных слотов в окнах (по диапазону дат), отсортированных по времени."""
+    """Возвращает [(doctor, slot)] свободных слотов в окнах (по диапазону дат), отсортированных по времени.
+
+    API расписания может вернуть слоты за пределами запрошенного периода —
+    поэтому дополнительно фильтруем по дате (date_from <= date <= date_to).
+    """
     found = []
     for doc in doctors:
         for slot in get_doctor_slots(client, child, doc, date_from, date_to,
                                      inquiry_purpose_id, appointment_id):
+            if not slot_in_range(slot, date_from, date_to):
+                continue
             if slot_in_windows(slot, windows):
                 found.append((doc, slot))
     found.sort(key=lambda x: x[1].start)
