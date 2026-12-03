@@ -5,6 +5,8 @@ import asyncio
 import logging
 import queue
 import re
+import socket
+import subprocess
 import threading
 from datetime import datetime, timedelta
 
@@ -579,7 +581,34 @@ class EmiasBot:
                                        parse_mode=ParseMode.HTML)
 
     # ---------- поллинг ----------
+    def _ensure_tunnel(self) -> bool:
+        """Поднимает SSH-SOCKS-туннель, если он упал (возвращает True, если жив/поднят)."""
+        t = self.config.get("tunnel") or {}
+        local = int(t.get("local_port", 1080))
+        host = t.get("host")
+        user = t.get("user")
+        if not host or not user:
+            return False
+        try:
+            s = socket.create_connection(("127.0.0.1", local), timeout=3)
+            s.close()
+            return True  # туннель жив
+        except OSError:
+            pass
+        port = int(t.get("port", 22))
+        logf = open("/tmp/socks-tunnel.log", "a")
+        subprocess.Popen(
+            ["ssh", "-N", "-D", f"127.0.0.1:{local}", "-p", str(port),
+             "-o", "ExitOnForwardFailure=yes",
+             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+             f"{user}@{host}"],
+            stdout=logf, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        log.warning("SOCKS-туннель был упал — перезапущен (%s@%s:%s)", user, host, port)
+        return True
+
     async def poll_missions(self, ctx: ContextTypes.DEFAULT_TYPE):
+        self._ensure_tunnel()
         for cid, m in list(self.missions.items()):
             if m.get("pending_plan"):
                 continue  # ждём подтверждения
