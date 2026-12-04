@@ -126,6 +126,7 @@ class EmiasBot:
         for i in range(0, len(specs), 2):
             row = [InlineKeyboardButton(s.name, callback_data=f"spec:{s.code}") for s in specs[i:i+2]]
             rows.append(row)
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="back:patient")])
         return InlineKeyboardMarkup(rows)
 
     def doctor_buttons(self, doctors: list[Doctor], selected: set[str] | None = None):
@@ -140,7 +141,11 @@ class EmiasBot:
             rows.append(row)
         rows.append([InlineKeyboardButton(BTN_ANY_DOCTOR, callback_data="doc:any"),
                      InlineKeyboardButton("✅ Выбрать этих", callback_data="doc:done")])
+        rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="back:specialty")])
         return InlineKeyboardMarkup(rows)
+
+    def back_button(self, target: str):
+        return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Назад", callback_data=f"back:{target}")]])
 
     async def send(self, update: Update, text: str, keyboard=None):
         if update.callback_query:
@@ -265,6 +270,27 @@ class EmiasBot:
             await self._on_specialty(update, st, data.split(":", 1)[1])
         elif data.startswith("doc:"):
             await self._on_doctor(update, st, data.split(":", 1)[1])
+        elif data.startswith("back:"):
+            await self._on_back(update, st, data.split(":", 1)[1])
+
+    async def _on_back(self, update, st, target):
+        m = st["mission"]
+        if target == "patient":
+            st["step"] = "patient"
+            await self.send(update, "👥 Кого записать? Взрослый — только один и отдельно; дети — можно несколько:",
+                            keyboard=self.patient_buttons(m.get("policies", []), m.get("patients", [])))
+        elif target == "specialty":
+            st["step"] = "specialty"
+            await self.send(update, "🩺 Выберите специальность:",
+                            keyboard=self.specialty_buttons(m.get("specs", [])))
+        elif target == "doctor":
+            st["step"] = "doctor"
+            await self.send(update, "👨‍⚕️ Выберите одного или нескольких врачей (повторный тап снимает выбор):",
+                            keyboard=self.doctor_buttons(m.get("doctors", []), set(m.get("surnames", []))))
+        elif target == "day":
+            st["step"] = "day"
+            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):",
+                            keyboard=self.back_button("doctor"))
 
     async def _on_patient(self, update, st, val):
         policies = st["mission"].get("policies", [])
@@ -333,11 +359,13 @@ class EmiasBot:
         if val == "any":
             st["mission"]["surnames"] = []
             st["step"] = "day"
-            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):")
+            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):",
+                            keyboard=self.back_button("doctor"))
             return
         if val == "done":
             st["step"] = "day"
-            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):")
+            await self.send(update, "📅 Укажите день (ДД.ММ.ГГГГ) или диапазон (ДД.ММ.ГГГГ-ДД.ММ.ГГГГ):",
+                            keyboard=self.back_button("doctor"))
             return
         # val = полное ФИО; берём фамилию (первое слово) и переключаем выбор
         surname = val.split()[0].lower()
@@ -380,20 +408,23 @@ class EmiasBot:
             if not days:
                 await update.effective_message.reply_text(
                     "Не понял дату. Формат: ДД.ММ.ГГГГ или диапазон ДД.ММ.ГГГГ-ДД.ММ.ГГГГ "
-                    "(например 2.12.2026 или 2.12.2026-4.12.2026)."
+                    "(например 2.12.2026 или 2.12.2026-4.12.2026).",
+                    reply_markup=self.back_button("doctor")
                 )
                 return
             st["mission"]["days"] = days
             st["step"] = "windows"
             await update.effective_message.reply_text(
                 "⏰ Укажите 1–2 временных окна через запятую.\n"
-                "Форматы: 09:00-11:00, 15:00-17:00   |   16.30-20.00   |   1630-2000"
+                "Форматы: 09:00-11:00, 15:00-17:00   |   16.30-20.00   |   1630-2000",
+                reply_markup=self.back_button("day")
             )
         elif step == "windows":
             windows = self._parse_windows(text)
             if not windows:
                 await update.effective_message.reply_text(
-                    "Формат: 1–2 интервала через запятую (ЧЧ:ММ-ЧЧ:ММ, ЧЧ.ММ-ЧЧ.ММ или ЧЧММ-ЧЧММ)."
+                    "Формат: 1–2 интервала через запятую (ЧЧ:ММ-ЧЧ:ММ, ЧЧ.ММ-ЧЧ.ММ или ЧЧММ-ЧЧММ).",
+                    reply_markup=self.back_button("day")
                 )
                 return
             st["mission"]["windows"] = windows
