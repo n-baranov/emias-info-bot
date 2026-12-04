@@ -82,8 +82,35 @@ def _find_sms_input(page):
     return None
 
 
+def _click_submit(page):
+    """Жмёт кнопку отправки формы (type=submit, иначе «Войти»/«Подтвердить»)."""
+    if page.locator("button[type=submit]").count() > 0:
+        page.click("button[type=submit]")
+    else:
+        page.click("button:has-text('одтвердить'), button:has-text('Войти')")
+
+
+def _is_challenge(text: str) -> bool:
+    """Экран антифрода/блокировки mos.ru (требует подтверждения)."""
+    low = (text or "").lower()
+    return any(k in low for k in (
+        "заблокирована", "подозрительн", "продолжите вход",
+        "вход в сервис не осуществлен", "не удалось войти",
+    ))
+
+
+def _collect_links(page) -> list[str]:
+    hrefs = []
+    for a in page.locator("a[href]:visible").all():
+        h = a.get_attribute("href")
+        if h:
+            hrefs.append(h)
+    return hrefs
+
+
 def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
-                dump_path: str | None = None, proxy: str | None = None) -> str:
+                dump_path: str | None = None, proxy: str | None = None,
+                challenge_provider=None) -> str:
     """Возвращает authorization code.
 
     Работает в headed-режиме под Xvfb (headless Chrome распознаётся mos.ru и
@@ -152,6 +179,7 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
         dump("after_submit")
 
         code = None
+        challenge_reported = False
         for _ in range(90):  # до ~90 c
             code = extract_code_from_url(page.url)
             if code:
@@ -161,11 +189,33 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
                 dump("sms_input_found")
                 sms = sms_provider()  # блокируется до получения кода из Telegram
                 sms_input.fill(sms)
-                if page.locator("button[type=submit]").count() > 0:
-                    page.click("button[type=submit]")
-                else:
-                    page.click("button:has-text('одтвердить'), button:has-text('Войти')")
+                _click_submit(page)
                 log.info("отправлен SMS-код")
+                page.wait_for_timeout(1000)
+                continue
+
+            # экран антифрода/блокировки — показываем пользователю и ждём ответа
+            if not challenge_reported:
+                try:
+                    txt = page.inner_text("body")
+                except Exception:
+                    txt = ""
+                if _is_challenge(txt):
+                    challenge_reported = True
+                    dump("challenge")
+                    if challenge_provider:
+                        links = _collect_links(page)
+                        resp = (challenge_provider(txt, links) or "").strip()
+                        if re.fullmatch(r"\d{4,6}", resp):
+                            # пользователь прислал код (SMS) — вводим, если поле появилось
+                            sms = _find_sms_input(page)
+                            if sms is not None:
+                                sms.fill(resp)
+                                _click_submit(page)
+                                log.info("введён код из ответа на challenge")
+                        elif resp.lower().startswith("http"):
+                            page.goto(resp, wait_until="domcontentloaded", timeout=60000)
+                            log.info("переход по ссылке из ответа на challenge")
             page.wait_for_timeout(1000)
 
         dump("after_sms")

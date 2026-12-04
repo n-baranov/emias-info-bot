@@ -36,9 +36,11 @@ class LoginManager:
         self.client = client
         self.config = config
         self._sms = queue.Queue()
-        self.events = queue.Queue()  # уведомления для Telegram (ok/err)
+        self._challenge = queue.Queue()
+        self.events = queue.Queue()  # уведомления для Telegram (ok/err/challenge)
         self.thread = None
         self.active = False
+        self.challenge_active = False
         self.last_error = None
         self.phone = None
         self.password = None
@@ -60,6 +62,7 @@ class LoginManager:
                 sms_provider=lambda: self._sms.get(),
                 proxy=self.config.get("proxy"),
                 dump_path="/tmp/emias_login_dump.html",
+                challenge_provider=self._challenge_provider,
             )
             self.client.exchange_code(code)
             self.events.put("✅ Вход в ЕМИАС выполнен. Нажмите /start, чтобы записаться.")
@@ -73,6 +76,24 @@ class LoginManager:
 
     def provide_sms(self, code: str):
         self._sms.put(code)
+
+    def provide_challenge(self, resp: str):
+        self._challenge.put(resp)
+
+    def _challenge_provider(self, text: str, links: list[str]) -> str:
+        """Сообщает пользователю о проверке mos.ru и ждёт его ответа (код/ссылка)."""
+        self.challenge_active = True
+        msg = "⚠️ mos.ru требует подтверждение входа.\n\n" + (text[:500] or "(текст недоступен)")
+        if links:
+            msg += "\n\nСсылки:\n" + "\n".join(links[:6])
+        msg += "\n\nОтветьте: SMS-код (4–6 цифр), ссылку для перехода или «отмена»."
+        self.events.put(msg)
+        try:
+            resp = self._challenge.get(timeout=600)  # до 10 минут
+        except queue.Empty:
+            resp = ""
+        self.challenge_active = False
+        return resp or ""
 
 
 class EmiasBot:
@@ -389,6 +410,12 @@ class EmiasBot:
         # диалог входа в mos.ru: телефон -> пароль
         if cid in self.login_dialog:
             await self._handle_login_input(update, ctx, text)
+            return
+
+        # ответ на проверку mos.ru (антифрод): код/ссылка/отмена
+        if self.login.challenge_active:
+            self.login.provide_challenge(text)
+            await update.effective_message.reply_text("Принято, обрабатываю…")
             return
 
         # SMS-код для уже запущенного логина
