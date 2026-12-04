@@ -187,6 +187,11 @@ class EmiasClient:
         raise EmiasError(code, desc, r.status_code)
 
     # ---- API ----
+    def get_policies(self) -> list[dict]:
+        """Список полисов ОМС (все пациенты: взрослые + дети)."""
+        data = self._request("GET", "/v2/policy/list")
+        return data.get("payload", {}).get("policies", []) if data else []
+
     def get_purposes(self, oms: str, birth: str):
         """Список целей обращения и специальностей."""
         return self._request(

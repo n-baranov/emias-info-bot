@@ -178,18 +178,29 @@ def free_slots_for_doctors(client, child, doctors, date_from, date_to, windows,
     return found
 
 
-def find_consecutive_pair(pairs: list[tuple[Doctor, Slot]]) -> Optional[tuple[Doctor, Slot, Slot]]:
-    """Ищет два соседних слота (slot2.start == slot1.end) у одного врача."""
+def find_consecutive_n(pairs: list[tuple[Doctor, Slot]], n: int):
+    """Ищет n соседних слотов подряд у одного врача. Возвращает (doc, [slot...]) или None."""
+    if n < 2:
+        return None
     by_doc: dict[int, list[Slot]] = {}
     for doc, slot in pairs:
         by_doc.setdefault(doc.resource_id, []).append(slot)
     for rid, slots in by_doc.items():
         slots.sort(key=lambda s: s.start)
-        for i in range(len(slots) - 1):
-            if slots[i].end == slots[i + 1].start:
+        for i in range(len(slots) - n + 1):
+            if all(slots[i + j].end == slots[i + j + 1].start for j in range(n - 1)):
                 doc = next(d for d, _ in pairs if d.resource_id == rid)
-                return doc, slots[i], slots[i + 1]
+                return doc, slots[i:i + n]
     return None
+
+
+def find_consecutive_pair(pairs: list[tuple[Doctor, Slot]]) -> Optional[tuple[Doctor, Slot, Slot]]:
+    """Ищет два соседних слота (slot2.start == slot1.end) у одного врача."""
+    res = find_consecutive_n(pairs, 2)
+    if not res:
+        return None
+    doc, slots = res
+    return doc, slots[0], slots[1]
 
 
 # псевдонимы: bookable-специальность -> ключевые слова в reception-специальности

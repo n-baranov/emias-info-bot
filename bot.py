@@ -21,16 +21,13 @@ from emias import EmiasClient, EmiasError
 from engine import (
     Specialty, Doctor, Slot,
     build_specialities, resolve_doctors, free_slots_for_doctors,
-    find_consecutive_pair, list_existing, shift_target, execute_action, fmt_slot,
+    find_consecutive_n, list_existing, shift_target, execute_action, fmt_slot,
 )
 from auth import sudir_login
 
 log = logging.getLogger("bot")
 
 # кнопки меню
-BTN_BOTH = "👶 Обоих"
-BTN_CONFIRM = "✅ Подтвердить"
-BTN_CANCEL = "❌ Отмена"
 BTN_ANY_DOCTOR = "Любой врач"
 
 
@@ -83,8 +80,9 @@ class EmiasBot:
         self.config = config
         self.login = LoginManager(client, config)
         self.states: dict[int, dict] = {}        # chat_id -> диалоговое состояние
-        self.missions: dict[int, dict] = {}      # chat_id -> ожидание второго слота
+        self.missions: dict[int, list] = {}      # chat_id -> список активных задач
         self.login_dialog: dict[int, dict] = {}  # chat_id -> шаг входа (phone/password)
+        self._next_mid = 1                       # счётчик id задач
 
     # ---------- whitelist ----------
     def allowed(self, update: Update) -> bool:
@@ -92,16 +90,34 @@ class EmiasBot:
         return uid in self.config.whitelist
 
     # ---------- хелперы ----------
-    def child_buttons(self):
-        kids = self.config.children
+    def _policy_to_patient(self, policy: dict) -> dict:
+        """Превращает полис из /v2/policy/list в пациента движка."""
+        return {
+            "key": policy["omsNumber"],
+            "oms": policy["omsNumber"],
+            "birth": policy.get("birthDate", ""),
+            "name": policy.get("policyName") or policy["omsNumber"],
+            "permission": policy.get("permissionType", "CHILD"),
+        }
+
+    def patient_buttons(self, policies: list[dict], selected: list[dict]):
+        """Кнопки выбора пациентов: взрослые отдельно, дети — можно несколько."""
+        sel_keys = {p["key"] for p in selected}
+        adults = [p for p in policies if p.get("permissionType") == "PERSONAL"]
+        children = [p for p in policies if p.get("permissionType") != "PERSONAL"]
         rows = []
-        if len(kids) == 2:
-            rows.append([InlineKeyboardButton(f"👶 {kids[0]['name']}", callback_data=f"child:{kids[0]['key']}"),
-                         InlineKeyboardButton(f"👶 {kids[1]['name']}", callback_data=f"child:{kids[1]['key']}")])
-            rows.append([InlineKeyboardButton(BTN_BOTH, callback_data="child:both")])
-        else:
-            for k in kids:
-                rows.append([InlineKeyboardButton(f"👶 {k['name']}", callback_data=f"child:{k['key']}")])
+        for p in adults:
+            name = p.get("policyName") or p["omsNumber"]
+            mark = "✅ " if p["omsNumber"] in sel_keys else ""
+            rows.append([InlineKeyboardButton(f"{mark}👤 {name}", callback_data=f"patient:{p['omsNumber']}")])
+        for i in range(0, len(children), 2):
+            row = []
+            for p in children[i:i + 2]:
+                name = p.get("policyName") or p["omsNumber"]
+                mark = "✅ " if p["omsNumber"] in sel_keys else ""
+                row.append(InlineKeyboardButton(f"{mark}👶 {name}", callback_data=f"patient:{p['omsNumber']}"))
+            rows.append(row)
+        rows.append([InlineKeyboardButton("✅ Выбрать этих", callback_data="patient:done")])
         return InlineKeyboardMarkup(rows)
 
     def specialty_buttons(self, specs: list[Specialty]):
@@ -125,18 +141,11 @@ class EmiasBot:
                      InlineKeyboardButton("✅ Выбрать этих", callback_data="doc:done")])
         return InlineKeyboardMarkup(rows)
 
-    def yesno_buttons(self):
-        return InlineKeyboardMarkup([[InlineKeyboardButton(BTN_CONFIRM, callback_data="confirm:yes"),
-                                      InlineKeyboardButton(BTN_CANCEL, callback_data="confirm:no")]])
-
     async def send(self, update: Update, text: str, keyboard=None):
         if update.callback_query:
             await update.callback_query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
         else:
             await update.effective_message.reply_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
-
-    def _child_obj(self, key: str) -> dict:
-        return self.config.child(key)
 
     # ---------- команды ----------
     async def cmd_start(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -152,9 +161,19 @@ class EmiasBot:
                 f"Введите номер телефона (или «-», чтобы использовать {default}):"
             )
             return
-        self.states[cid] = {"step": "child", "mission": {}}
+        try:
+            policies = self.client.get_policies()
+        except EmiasError as e:
+            await update.effective_message.reply_text(f"⚠️ Ошибка загрузки полисов: {e}")
+            return
+        if not policies:
+            await update.effective_message.reply_text("Нет доступных полисов ОМС.")
+            return
+        st = {"step": "patient", "mission": {"policies": policies, "patients": []}}
+        self.states[cid] = st
         await update.effective_message.reply_text(
-            "👋 Кого записать?", reply_markup=self.child_buttons()
+            "👥 Кого записать? Взрослый — только один и отдельно; дети — можно несколько:",
+            reply_markup=self.patient_buttons(policies, [])
         )
 
     async def cmd_stop(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -163,7 +182,7 @@ class EmiasBot:
         cid = update.effective_chat.id
         self.states.pop(cid, None)
         self.missions.pop(cid, None)
-        await update.effective_message.reply_text("⏹ Остановлено. Текущая задача отменена.")
+        await update.effective_message.reply_text("⏹ Остановлено. Все текущие задачи отменены.")
 
     async def cmd_status(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not self.allowed(update):
@@ -172,18 +191,18 @@ class EmiasBot:
         lines = []
         lines.append(f"Токен ЕМИАС: {'есть' if self.client.has_tokens() else 'нет (нужен вход)'}")
         lines.append(f"Интервал проверки слотов: {self.config.poll_interval_sec} с")
-        m = self.missions.get(cid)
-        if m:
-            names = ", ".join(self._child_obj(k)["name"] for k in m["children"])
-            dr = m["day_from"][8:10] + "." + m["day_from"][5:7]
-            if m["day_to"] != m["day_from"]:
-                dr += "–" + m["day_to"][8:10] + "." + m["day_to"][5:7]
-            wins = ", ".join(f"{a}-{b}" for a, b in m["windows"])
-            booked = ", ".join(self._child_obj(k)["name"] for k in m["booked"]) or "никто"
-            lines.append(f"🔎 Ищу для: {names}")
-            lines.append(f"Даты: {dr}; окна: {wins}")
-            lines.append(f"Уже записано: {booked}")
-            lines.append(f"Жду подтверждения переноса: {'да' if m.get('pending_plan') else 'нет'}")
+        missions = self.missions.get(cid, [])
+        if missions:
+            lines.append(f"Активных задач: {len(missions)}")
+            for m in missions:
+                names = ", ".join(p["name"] for p in m["patients"])
+                dr = m["day_from"][8:10] + "." + m["day_from"][5:7]
+                if m["day_to"] != m["day_from"]:
+                    dr += "–" + m["day_to"][8:10] + "." + m["day_to"][5:7]
+                wins = ", ".join(f"{a}-{b}" for a, b in m["windows"])
+                booked = ", ".join(m["patient_map"][k]["name"] for k in m["booked"]) or "никто"
+                lines.append(f"  #{m['id']} {names}: {dr} {wins} | записано: {booked}"
+                             f" | подтверждение: {'да' if m.get('pending_plan') else 'нет'}")
         else:
             lines.append("Активных задач поиска нет")
         st = self.states.get(cid, {}).get("step")
@@ -212,39 +231,60 @@ class EmiasBot:
         log.info("callback user=%s data=%r", update.effective_user.id, data)
         cid = update.effective_chat.id
         if data.startswith("poll:"):
-            await self._on_poll_confirm(update, ctx, data.split(":", 1)[1])
+            _, mid, val = data.split(":", 2)
+            await self._on_poll_confirm(update, ctx, mid, val)
             return
         st = self.states.get(cid)
         if not st:
             await q.edit_message_text("Нажмите /start")
             return
 
-        if data.startswith("child:"):
-            await self._on_child(update, st, data.split(":", 1)[1])
+        if data.startswith("patient:"):
+            await self._on_patient(update, st, data.split(":", 1)[1])
         elif data.startswith("spec:"):
             await self._on_specialty(update, st, data.split(":", 1)[1])
         elif data.startswith("doc:"):
             await self._on_doctor(update, st, data.split(":", 1)[1])
 
-    async def _on_child(self, update, st, val):
-        kids = self.config.children
-        if val == "both":
-            keys = [k["key"] for k in kids]
-        else:
-            keys = [val]
-        st["mission"]["children"] = keys
-        # загрузить специальности
-        child = self._child_obj(keys[0])
-        try:
-            purposes = self.client.get_purposes(child["oms"], child["birth"])
-            specs = build_specialities(purposes)
-        except EmiasError as e:
-            await self.send(update, f"⚠️ Ошибка загрузки специальностей: {e}")
-            self.states.pop(update.effective_chat.id, None)
+    async def _on_patient(self, update, st, val):
+        policies = st["mission"].get("policies", [])
+        patients = st["mission"].get("patients", [])
+        if val == "done":
+            if not patients:
+                await self.send(update, "Сначала выберите пациента.")
+                return
+            first = patients[0]
+            try:
+                purposes = self.client.get_purposes(first["oms"], first["birth"])
+                specs = build_specialities(purposes)
+            except EmiasError as e:
+                await self.send(update, f"⚠️ Ошибка загрузки специальностей: {e}")
+                self.states.pop(update.effective_chat.id, None)
+                return
+            st["mission"]["patients"] = patients
+            st["mission"]["specs"] = specs
+            st["step"] = "specialty"
+            await self.send(update, "🩺 Выберите специальность:", keyboard=self.specialty_buttons(specs))
             return
-        st["mission"]["specs"] = specs
-        st["step"] = "specialty"
-        await self.send(update, "🩺 Выберите специальность:", keyboard=self.specialty_buttons(specs))
+
+        policy = next((p for p in policies if p["omsNumber"] == val), None)
+        if not policy:
+            return
+        patient = self._policy_to_patient(policy)
+        if patient["permission"] == "PERSONAL":
+            # взрослый — только один и отдельно
+            patients = [patient]
+        else:
+            # ребёнок: убираем взрослых, переключаем этого ребёнка
+            patients = [p for p in patients if p["permission"] != "PERSONAL"]
+            if patient["key"] in [p["key"] for p in patients]:
+                patients = [p for p in patients if p["key"] != patient["key"]]
+            else:
+                patients.append(patient)
+        st["mission"]["patients"] = patients
+        await self.send(update,
+                        "👥 Кого записать? Взрослый — только один и отдельно; дети — можно несколько:",
+                        keyboard=self.patient_buttons(policies, patients))
 
     async def _on_specialty(self, update, st, code):
         specs = st["mission"]["specs"]
@@ -253,9 +293,9 @@ class EmiasBot:
             return
         st["mission"]["specialty"] = spec
         # врачи
-        children = [self._child_obj(k) for k in st["mission"]["children"]]
+        patients = st["mission"]["patients"]
         try:
-            doctors, conflicts = resolve_doctors(self.client, children, spec)
+            doctors, conflicts = resolve_doctors(self.client, patients, spec)
         except EmiasError as e:
             await self.send(update, f"⚠️ Ошибка загрузки врачей: {e}")
             return
@@ -378,35 +418,47 @@ class EmiasBot:
             )
 
     def _parse_single_day(self, text: str):
+        """Возвращает (date, has_year) или None."""
         m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?", text)
         if not m:
             return None
         d, mo = int(m.group(1)), int(m.group(2))
-        y = int(m.group(3)) if m.group(3) else datetime.now().year
+        has_year = bool(m.group(3))
+        y = int(m.group(3)) if has_year else datetime.now().year
         if y < 100:
             y += 2000
         try:
             dt = datetime(y, mo, d)
         except ValueError:
             return None
-        if m.group(3) is None and dt.date() < datetime.now().date():
-            dt = datetime(y + 1, mo, d)
-        return dt.date()
+        return dt.date(), has_year
 
     def _parse_days(self, text: str):
         """День или диапазон: ДД.ММ.ГГГГ либо ДД.ММ.ГГГГ-ДД.ММ.ГГГГ. Возвращает (date_from, date_to)."""
         parts = [p.strip() for p in text.split("-") if p.strip()]
         if not (1 <= len(parts) <= 2):
             return None
-        days = [self._parse_single_day(p) for p in parts]
-        if any(d is None for d in days):
+        parsed = [self._parse_single_day(p) for p in parts]
+        if any(x is None for x in parsed):
             return None
+        days = [d for d, _ in parsed]
+        has_years = [hy for _, hy in parsed]
+        # если год не указан и начало в прошлом — сдвигаем весь диапазон на следующий год
+        if not has_years[0] and days[0] < datetime.now().date():
+            days = [self._next_year(d) for d in days]
         if len(days) == 1:
             return (days[0], days[0])
         d1, d2 = days
         if d2 < d1:
             d1, d2 = d2, d1
         return (d1, d2)
+
+    @staticmethod
+    def _next_year(d):
+        try:
+            return d.replace(year=d.year + 1)
+        except ValueError:
+            return datetime(d.year + 1, 2, 28).date()
 
     def _parse_time_range(self, s: str):
         mm = re.fullmatch(r"(\d{1,2})[:.](\d{2})\s*-\s*(\d{1,2})[:.](\d{2})", s)
@@ -440,7 +492,7 @@ class EmiasBot:
         cid = update.effective_chat.id
         m = st["mission"]
         spec: Specialty = m["specialty"]
-        children = [self._child_obj(k) for k in m["children"]]
+        patients = m["patients"]
         surnames = m.get("surnames") or []
         day_from, day_to = m["days"]
         windows = m["windows"]
@@ -448,9 +500,9 @@ class EmiasBot:
         doctors = [d for d in m["doctors"] if (not surnames) or d.surname in surnames]
         conflicts = dict(m["conflicts"])
 
-        # id записи для переноса (для конфликтующих детей)
+        # id записи для переноса (для пациентов с конфликтом)
         shift_ids = {}
-        for c in children:
+        for c in patients:
             if conflicts.get(c["key"]):
                 appts = list_existing(self.client, c)
                 tgt = shift_target(appts, spec)
@@ -459,8 +511,12 @@ class EmiasBot:
                 else:
                     conflicts[c["key"]] = False
 
+        mid = self._next_mid
+        self._next_mid += 1
         mission = {
-            "children": [c["key"] for c in children],
+            "id": mid,
+            "patients": patients,
+            "patient_map": {p["key"]: p for p in patients},
             "specialty": spec,
             "doctors": doctors,
             "day_from": day_from.strftime("%Y-%m-%d"),
@@ -471,10 +527,10 @@ class EmiasBot:
             "booked": {},
             "pending_plan": None,
         }
-        self.missions[cid] = mission
+        self.missions.setdefault(cid, []).append(mission)
         self.states.pop(cid, None)
 
-        names = ", ".join(c["name"] for c in children)
+        names = ", ".join(p["name"] for p in patients)
         dr = day_from.strftime("%d.%m") if day_from == day_to else f"{day_from.strftime('%d.%m')}–{day_to.strftime('%d.%m')}"
         doc_names = ", ".join(d.full_name for d in doctors) or "любой"
         wins = ", ".join(f"{a}-{b}" for a, b in windows)
@@ -486,10 +542,10 @@ class EmiasBot:
         )
         await self._poll_mission(ctx, cid, mission)
 
-    def _mk_action(self, child_key, doc, slot, m):
-        kind = "shift" if m["conflicts"].get(child_key) else "create"
-        return {"child_key": child_key, "doctor": doc, "slot": slot, "kind": kind,
-                "appointment_id": m["shift_ids"].get(child_key)}
+    def _mk_action(self, patient_key, doc, slot, m):
+        kind = "shift" if m["conflicts"].get(patient_key) else "create"
+        return {"patient_key": patient_key, "doctor": doc, "slot": slot, "kind": kind,
+                "appointment_id": m["shift_ids"].get(patient_key)}
 
     def _fmt_slot(self, slot):
         d = slot.start[:10]
@@ -497,10 +553,10 @@ class EmiasBot:
 
     async def _poll_mission(self, ctx, cid, m):
         spec = m["specialty"]
-        children = [self._child_obj(k) for k in m["children"]]
-        remaining = [c for c in children if c["key"] not in m["booked"]]
+        patients = m["patients"]
+        remaining = [c for c in patients if c["key"] not in m["booked"]]
         if not remaining:
-            self.missions.pop(cid, None)
+            self._remove_mission(cid, m)
             return
 
         first = remaining[0]
@@ -512,36 +568,42 @@ class EmiasBot:
         if not free:
             return  # продолжаем искать (молча)
 
-        if len(remaining) == 2:
-            pair = find_consecutive_pair(free)
-            if pair:
-                doc, s1, s2 = pair
-                await self._execute_or_confirm(ctx, cid, m, [
-                    self._mk_action(remaining[0]["key"], doc, s1, m),
-                    self._mk_action(remaining[1]["key"], doc, s2, m),
-                ])
+        if len(remaining) >= 2:
+            res = find_consecutive_n(free, len(remaining))
+            if res:
+                doc, slots = res
+                actions = [self._mk_action(remaining[i]["key"], doc, slots[i], m)
+                           for i in range(len(remaining))]
+                await self._execute_or_confirm(ctx, cid, m, actions)
             else:
-                # один слот на двоих — записываем одного (без конфликта, если есть)
+                # подряд не нашлось — записываем одного (без конфликта, если есть)
                 doc, slot = free[0]
-                child = next((c for c in remaining if not m["conflicts"].get(c["key"])), remaining[0])
-                await self._execute_or_confirm(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)])
+                pat = next((c for c in remaining if not m["conflicts"].get(c["key"])), remaining[0])
+                await self._execute_or_confirm(ctx, cid, m, [self._mk_action(pat["key"], doc, slot, m)])
             return
 
-        # один оставшийся ребёнок
-        child = remaining[0]
+        # один оставшийся пациент
+        pat = remaining[0]
         if m["booked"]:
             sibling_slot = next(iter(m["booked"].values()))
             adjacent = [x for x in free if x[1].start == sibling_slot.end or x[1].end == sibling_slot.start]
             if adjacent:
                 doc, slot = adjacent[0]
-                await self._execute_or_confirm(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)])
+                await self._execute_or_confirm(ctx, cid, m, [self._mk_action(pat["key"], doc, slot, m)])
             else:
                 doc, slot = free[0]
-                await self._ask_confirm_slot(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)],
+                await self._ask_confirm_slot(ctx, cid, m, [self._mk_action(pat["key"], doc, slot, m)],
                                              note="слот есть, но не рядом с уже записанным")
         else:
             doc, slot = free[0]
-            await self._execute_or_confirm(ctx, cid, m, [self._mk_action(child["key"], doc, slot, m)])
+            await self._execute_or_confirm(ctx, cid, m, [self._mk_action(pat["key"], doc, slot, m)])
+
+    def _remove_mission(self, cid, m):
+        lst = self.missions.get(cid)
+        if lst and m in lst:
+            lst.remove(m)
+        if not lst:
+            self.missions.pop(cid, None)
 
     async def _execute_or_confirm(self, ctx, cid, m, actions):
         if any(a["kind"] == "shift" for a in actions):
@@ -553,29 +615,30 @@ class EmiasBot:
         m["pending_plan"] = actions
         lines = []
         for a in actions:
-            c = self._child_obj(a["child_key"])
+            c = m["patient_map"][a["patient_key"]]
             tag = "ПЕРЕНОС" if a["kind"] == "shift" else "запись"
             lines.append(f"• {c['name']}: {tag} → {a['doctor'].full_name} {self._fmt_slot(a['slot'])}")
         extra = f"\n\nℹ️ {note}" if note else ""
         await ctx.bot.send_message(cid, "⚠️ Подтвердите:\n" + "\n".join(lines) + extra,
-                                   reply_markup=self.poll_confirm_buttons(), parse_mode=ParseMode.HTML)
+                                   reply_markup=self.poll_confirm_buttons(m["id"]),
+                                   parse_mode=ParseMode.HTML)
 
     async def _execute_actions(self, ctx, cid, m, actions):
         dry = self.config.dry_run
         spec = m["specialty"]
         results = []
         for a in actions:
-            c = self._child_obj(a["child_key"])
+            c = m["patient_map"][a["patient_key"]]
             results.append(execute_action(self.client, c, spec, a["doctor"], a["slot"], a["kind"],
                                           a.get("appointment_id"), dry))
-            m["booked"][a["child_key"]] = a["slot"]
+            m["booked"][a["patient_key"]] = a["slot"]
         m["pending_plan"] = None
-        if set(m["booked"]) >= set(m["children"]):
-            self.missions.pop(cid, None)
+        if set(m["booked"]) >= {p["key"] for p in m["patients"]}:
+            self._remove_mission(cid, m)
             await ctx.bot.send_message(cid, "✅ Готово:\n" + "\n".join(f"• {r}" for r in results),
                                        parse_mode=ParseMode.HTML)
         else:
-            rest = [self._child_obj(k)["name"] for k in m["children"] if k not in m["booked"]]
+            rest = [p["name"] for p in m["patients"] if p["key"] not in m["booked"]]
             await ctx.bot.send_message(cid, "✅ " + "\n".join(f"• {r}" for r in results) +
                                        f"\n⏳ Продолжаю искать для: {', '.join(rest)}.",
                                        parse_mode=ParseMode.HTML)
@@ -609,23 +672,25 @@ class EmiasBot:
 
     async def poll_missions(self, ctx: ContextTypes.DEFAULT_TYPE):
         self._ensure_tunnel()
-        for cid, m in list(self.missions.items()):
-            if m.get("pending_plan"):
-                continue  # ждём подтверждения
-            try:
-                await self._poll_mission(ctx, cid, m)
-            except Exception:
-                log.exception("poll mission %s", cid)
+        for cid, missions in list(self.missions.items()):
+            for m in list(missions):
+                if m.get("pending_plan"):
+                    continue  # ждём подтверждения
+                try:
+                    await self._poll_mission(ctx, cid, m)
+                except Exception:
+                    log.exception("poll mission %s", cid)
 
-    def poll_confirm_buttons(self):
-        return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Подтвердить", callback_data="poll:yes"),
-                                      InlineKeyboardButton("❌ Отмена", callback_data="poll:no")]])
+    def poll_confirm_buttons(self, mid):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Подтвердить", callback_data=f"poll:{mid}:yes"),
+             InlineKeyboardButton("❌ Отмена", callback_data=f"poll:{mid}:no")]])
 
-    async def _on_poll_confirm(self, update, ctx, val):
+    async def _on_poll_confirm(self, update, ctx, mid, val):
         cid = update.effective_chat.id
-        m = self.missions.get(cid)
+        m = next((x for x in self.missions.get(cid, []) if str(x.get("id")) == mid), None)
         if not m:
-            await update.callback_query.answer("Нет активной задачи")
+            await update.callback_query.answer("Задача уже завершена")
             return
         plan = m.get("pending_plan")
         if val != "yes" or not plan:

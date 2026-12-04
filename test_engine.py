@@ -1,6 +1,7 @@
 """Юнит-тесты чистых функций движка (без сети)."""
 from engine import (build_specialities, parse_slots, slot_in_windows, slot_in_range,
-                    find_consecutive_pair, shift_target, Slot, Doctor, Specialty)
+                    find_consecutive_pair, find_consecutive_n, shift_target,
+                    Slot, Doctor, Specialty)
 
 PURPOSES = {"payload": [
     {"inquiryPurposeCode": 362, "inquiryPurposeId": 97, "title": "Вакцинация, в т.ч. от гриппа",
@@ -90,10 +91,24 @@ def test_slot_in_range():
     print("test_slot_in_range OK")
 
 
+def test_consecutive_n():
+    d = Doctor(resource_id=1, complex_resource_ids=[123456789], reception_type_id=2063,
+               surname="тестова", full_name="Тестова А.Б.", speciality_name="", lpu_name="")
+    mk = lambda a, b: (d, Slot(start=a, end=b, complex_resource_id=123456789))
+    free = [mk("2026-12-08T08:00:00+03:00", "2026-12-08T08:12:00+03:00"),
+            mk("2026-12-08T08:12:00+03:00", "2026-12-08T08:24:00+03:00"),
+            mk("2026-12-08T08:24:00+03:00", "2026-12-08T08:36:00+03:00")]
+    doc, slots = find_consecutive_n(free, 3)
+    assert doc and len(slots) == 3
+    assert find_consecutive_n(free, 4) is None
+    print("test_consecutive_n OK")
+
+
 if __name__ == "__main__":
     test_specialities()
     test_slots_and_windows()
     test_consecutive()
     test_shift_target()
     test_slot_in_range()
+    test_consecutive_n()
     print("ALL OK")
