@@ -7,6 +7,8 @@ SMS-код запрашивается через колбэк sms_provider() -> 
 from __future__ import annotations
 
 import logging
+import os
+import random
 import re
 import time
 from urllib.parse import urlparse, parse_qs
@@ -80,9 +82,13 @@ def _find_sms_input(page):
     return None
 
 
-def sudir_login(login: str, password: str, sms_provider, headless: bool = True,
+def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
                 dump_path: str | None = None, proxy: str | None = None) -> str:
-    """Возвращает authorization code."""
+    """Возвращает authorization code.
+
+    Работает в headed-режиме под Xvfb (headless Chrome распознаётся mos.ru и
+    блокирует учётную запись).
+    """
     from playwright.sync_api import sync_playwright
 
     pw_proxy = None
@@ -91,31 +97,50 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = True,
         pw_proxy = {"server": proxy.replace("socks5h://", "socks5://")}
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chrome", headless=headless)
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":99")  # Xvfb
+        browser = p.chromium.launch(channel="chrome", headless=headless, env=env)
         ctx = browser.new_context(proxy=pw_proxy)
+        # скрываем признаки автоматизации
+        ctx.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
         page = ctx.new_page()
 
         def dump(step):
             if dump_path:
                 try:
+                    txt = page.inner_text("body")
                     with open(dump_path, "a", encoding="utf-8") as f:
                         f.write(f"\n===== {step} | {page.url} =====\n")
-                        f.write(page.content()[:4000] + "\n")
+                        f.write("TEXT: " + txt.replace("\n", " | ")[:1500] + "\n")
+                        for loc in page.locator("input:visible").all():
+                            f.write(f"  INPUT type={loc.get_attribute('type')} id={loc.get_attribute('id')} "
+                                    f"name={loc.get_attribute('name')} ph={loc.get_attribute('placeholder')}\n")
+                        for b in page.locator("button:visible").all():
+                            t = (b.inner_text() or "").strip().replace("\n", " ")
+                            if t:
+                                f.write(f"  BUTTON {t[:60]}\n")
                 except Exception:
                     pass
 
         page.goto(SUDIR_AUTH_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector("input#login", timeout=30000)
-        page.fill("input#login", login)
-        page.fill("input#password", password)
+        page.wait_for_timeout(random.randint(500, 1200))
+        page.fill("input#login", login, delay=random.randint(60, 120))
+        page.wait_for_timeout(random.randint(300, 700))
+        page.fill("input#password", password, delay=random.randint(60, 120))
         dump("filled")
 
-        # кнопка «Войти»
+        # кнопка «Войти» (небольшая пауза, как у человека)
+        page.wait_for_timeout(random.randint(400, 900))
         if page.locator("button[type=submit]").count() > 0:
             page.click("button[type=submit]")
         else:
             page.click("button:has-text('Войти')")
         log.info("отправлена форма входа")
+        page.wait_for_timeout(3000)
+        dump("after_submit")
 
         code = None
         for _ in range(90):  # до ~90 c
@@ -124,6 +149,7 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = True,
                 break
             sms_input = _find_sms_input(page)
             if sms_input is not None:
+                dump("sms_input_found")
                 sms = sms_provider()  # блокируется до получения кода из Telegram
                 sms_input.fill(sms)
                 if page.locator("button[type=submit]").count() > 0:

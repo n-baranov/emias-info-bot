@@ -59,6 +59,7 @@ class LoginManager:
                 self.phone, self.password,
                 sms_provider=lambda: self._sms.get(),
                 proxy=self.config.get("proxy"),
+                dump_path="/tmp/emias_login_dump.html",
             )
             self.client.exchange_code(code)
             self.events.put("✅ Вход в ЕМИАС выполнен. Нажмите /start, чтобы записаться.")
@@ -644,6 +645,16 @@ class EmiasBot:
                                        parse_mode=ParseMode.HTML)
 
     # ---------- поллинг ----------
+    def _ensure_xvfb(self):
+        """Запускает виртуальный дисплей Xvfb :99 (нужен для headed-входа в mos.ru)."""
+        r = subprocess.run(["pgrep", "-f", "Xvfb :99"], capture_output=True)
+        if r.returncode == 0:
+            return
+        logf = open("/tmp/xvfb.log", "a")
+        subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x800x24", "-ac"],
+                         stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        log.warning("Xvfb :99 запущен")
+
     def _ensure_tunnel(self) -> bool:
         """Поднимает SSH-SOCKS-туннель, если он упал (возвращает True, если жив/поднят)."""
         t = self.config.get("tunnel") or {}
@@ -671,6 +682,7 @@ class EmiasBot:
         return True
 
     async def poll_missions(self, ctx: ContextTypes.DEFAULT_TYPE):
+        self._ensure_xvfb()
         self._ensure_tunnel()
         for cid, missions in list(self.missions.items()):
             for m in list(missions):
