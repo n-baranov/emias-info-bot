@@ -99,8 +99,15 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
     with sync_playwright() as p:
         env = dict(os.environ)
         env.setdefault("DISPLAY", ":99")  # Xvfb
-        browser = p.chromium.launch(channel="chrome", headless=headless, env=env)
-        ctx = browser.new_context(proxy=pw_proxy)
+        # Постоянный профиль Chrome: mos.ru запоминает «доверенное устройство»
+        # по cookie/отпечатку и перестаёт блокировать вход как подозрительный.
+        profile_dir = os.path.expanduser(
+            os.environ.get("EMIAS_CHROME_PROFILE", "~/.emias-chrome-profile")
+        )
+        ctx = p.chromium.launch_persistent_context(
+            profile_dir, channel="chrome", headless=headless, env=env, proxy=pw_proxy,
+            viewport={"width": 1280, "height": 800},
+        )
         # скрываем признаки автоматизации
         ctx.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
@@ -127,9 +134,11 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
         page.goto(SUDIR_AUTH_URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector("input#login", timeout=30000)
         page.wait_for_timeout(random.randint(500, 1200))
-        page.fill("input#login", login, delay=random.randint(60, 120))
+        page.fill("input#login", "")
+        page.type("input#login", login, delay=random.randint(60, 120))
         page.wait_for_timeout(random.randint(300, 700))
-        page.fill("input#password", password, delay=random.randint(60, 120))
+        page.fill("input#password", "")
+        page.type("input#password", password, delay=random.randint(60, 120))
         dump("filled")
 
         # кнопка «Войти» (небольшая пауза, как у человека)
@@ -162,7 +171,6 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
         dump("after_sms")
         code = code or extract_code_from_url(page.url)
         ctx.close()
-        browser.close()
         if not code:
             raise LoginError("не удалось получить authorization code (проверьте логин/пароль/код SMS)")
         return code
