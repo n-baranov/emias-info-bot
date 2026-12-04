@@ -214,8 +214,27 @@ class EmiasBot:
     async def cmd_login(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not self.allowed(update):
             return
-        self.client.clear_tokens()
         cid = update.effective_chat.id
+        # Не сбрасываем токены, пока сессия валидна.
+        if self.client.has_tokens():
+            self._ensure_xvfb()
+            self._ensure_tunnel()
+            try:
+                self.client.get_policies()
+            except EmiasError as e:
+                if e.code == "NETWORK":
+                    await update.effective_message.reply_text(
+                        "⚠️ Не удалось проверить сессию (сеть/туннель). Токены не сброшены — повторите позже."
+                    )
+                    return
+                log.warning("login: сессия невалидна (%s) — входим заново", e.code)
+            else:
+                await update.effective_message.reply_text(
+                    "✅ Уже выполнен вход в ЕМИАС — сессия валидна. Используйте /start."
+                )
+                return
+        # токенов нет или они невалидны — полный вход
+        self.client.clear_tokens()
         self.login_dialog[cid] = {"step": "phone"}
         default = self.config.get("mosru_login") or "—"
         await update.effective_message.reply_text(
