@@ -71,6 +71,7 @@ class EmiasClient:
         self._lock = threading.Lock()
         self._tokens = self.store.load()
         self.token_dead = False  # True, когда refresh-токен больше не работает
+        self.network_down = False  # True, когда сеть/туннель до ЕМИАС недоступны
 
     # ---- токены ----
     @property
@@ -167,7 +168,9 @@ class EmiasClient:
                             method, url, headers=self._headers(),
                             json=json_body, params=params, timeout=30,
                         )
-                return self._handle(r)
+                result = self._handle(r)
+                self.network_down = False
+                return result
             except requests.RequestException as e:
                 last_exc = e
                 log.warning("сетевая ошибка %s (попытка %d): %s", path, attempt + 1, e)
@@ -181,6 +184,7 @@ class EmiasClient:
                 raise
         if isinstance(last_exc, EmiasError):
             raise last_exc
+        self.network_down = True
         raise EmiasError("NETWORK", str(last_exc))
 
     def _handle(self, r: requests.Response):

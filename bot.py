@@ -106,6 +106,7 @@ class EmiasBot:
         self.login_dialog: dict[int, dict] = {}  # chat_id -> шаг входа (phone/password)
         self._next_mid = 1                       # счётчик id задач
         self._token_dead_notified = False        # чтобы не спамить о мёртвом токене
+        self._network_down_count = 0             # подряд неудачных попыток из-за сети
 
     # ---------- whitelist ----------
     def allowed(self, update: Update) -> bool:
@@ -788,6 +789,20 @@ class EmiasBot:
                     log.warning("не удалось уведомить %s: %s", uid, e)
         elif not self.client.token_dead:
             self._token_dead_notified = False
+        # сеть/туннель недоступны дольше ~3 минут — сообщаем один раз
+        if self.client.network_down:
+            self._network_down_count += 1
+            if self._network_down_count == 3:
+                for uid in self.config.whitelist:
+                    try:
+                        await ctx.bot.send_message(
+                            uid, "⚠️ Сеть/туннель до ЕМИАС недоступны — поиск приостановлен. "
+                                 "Бот продолжает пытаться восстановить туннель."
+                        )
+                    except Exception as e:
+                        log.warning("не удалось уведомить %s: %s", uid, e)
+        else:
+            self._network_down_count = 0
         for cid, missions in list(self.missions.items()):
             for m in list(missions):
                 if m.get("pending_plan"):
