@@ -70,6 +70,7 @@ class EmiasClient:
             self._session.proxies.update({"http": proxy, "https": proxy})
         self._lock = threading.Lock()
         self._tokens = self.store.load()
+        self.token_dead = False  # True, когда refresh-токен больше не работает
 
     # ---- токены ----
     @property
@@ -101,24 +102,31 @@ class EmiasClient:
             "id_token": data.get("id_token"),
         }
         self.store.save(self._tokens)
+        self.token_dead = False
         return self._tokens
 
     def refresh(self) -> dict:
         rt = self.refresh_token
         if not rt:
+            self.token_dead = True
             raise EmiasError("NO_REFRESH", "нет refresh_token")
-        r = self._session.post(
-            f"{WEB_BASE}/web-api/refreshTokens/",
-            json={"refreshToken": rt},
-            timeout=30,
-        )
+        try:
+            r = self._session.post(
+                f"{WEB_BASE}/web-api/refreshTokens/",
+                json={"refreshToken": rt},
+                timeout=30,
+            )
+        except requests.RequestException:
+            raise  # сеть — токен не помечаем мёртвым
         data = self._json_or_raise(r, "REFRESH_FAILED")
         if not data.get("access_token"):
+            self.token_dead = True
             raise EmiasError("REFRESH_FAILED", "пустой access_token в ответе refresh")
         self._tokens["access_token"] = data["access_token"]
         if data.get("refresh_token"):
             self._tokens["refresh_token"] = data["refresh_token"]
         self.store.save(self._tokens)
+        self.token_dead = False
         return self._tokens
 
     # ---- HTTP ----
@@ -184,6 +192,8 @@ class EmiasClient:
         err = data.get("error", {}) if isinstance(data, dict) else {}
         code = err.get("code", "HTTP_ERROR")
         desc = err.get("description", r.text[:300])
+        if code == "SUDIR_TOKEN_EXPIRED":
+            self.token_dead = True
         raise EmiasError(code, desc, r.status_code)
 
     # ---- API ----

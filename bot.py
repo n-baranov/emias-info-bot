@@ -105,6 +105,7 @@ class EmiasBot:
         self.missions: dict[int, list] = {}      # chat_id -> список активных задач
         self.login_dialog: dict[int, dict] = {}  # chat_id -> шаг входа (phone/password)
         self._next_mid = 1                       # счётчик id задач
+        self._token_dead_notified = False        # чтобы не спамить о мёртвом токене
 
     # ---------- whitelist ----------
     def allowed(self, update: Update) -> bool:
@@ -211,12 +212,26 @@ class EmiasBot:
         self.missions.pop(cid, None)
         await update.effective_message.reply_text("⏹ Остановлено. Все текущие задачи отменены.")
 
+    def _token_status(self) -> str:
+        """Реальная проверка токена (не просто наличие строки)."""
+        if not self.client.has_tokens():
+            return "нет (нужен вход)"
+        try:
+            self.client.get_policies()
+            return "✅ валиден"
+        except EmiasError as e:
+            if e.code == "NETWORK":
+                return "⚠️ сеть/туннель — не проверить"
+            return f"⚠️ протух/невалиден ({e.code}) — нужен /login"
+
     async def cmd_status(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not self.allowed(update):
             return
         cid = update.effective_chat.id
+        self._ensure_xvfb()
+        self._ensure_tunnel()
         lines = []
-        lines.append(f"Токен ЕМИАС: {'есть' if self.client.has_tokens() else 'нет (нужен вход)'}")
+        lines.append("Токен ЕМИАС: " + self._token_status())
         lines.append(f"Интервал проверки слотов: {self.config.poll_interval_sec} с")
         missions = self.missions.get(cid, [])
         if missions:
@@ -761,6 +776,18 @@ class EmiasBot:
     async def poll_missions(self, ctx: ContextTypes.DEFAULT_TYPE):
         self._ensure_xvfb()
         self._ensure_tunnel()
+        # токен умер — сообщаем один раз, а не молчим неделями
+        if self.client.token_dead and not self._token_dead_notified:
+            self._token_dead_notified = True
+            for uid in self.config.whitelist:
+                try:
+                    await ctx.bot.send_message(
+                        uid, "⚠️ Токен ЕМИАС протух — поиск не работает. Отправьте /login."
+                    )
+                except Exception as e:
+                    log.warning("не удалось уведомить %s: %s", uid, e)
+        elif not self.client.token_dead:
+            self._token_dead_notified = False
         for cid, missions in list(self.missions.items()):
             for m in list(missions):
                 if m.get("pending_plan"):
