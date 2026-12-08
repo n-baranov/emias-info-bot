@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import queue
 import re
 import socket
 import subprocess
 import threading
+from dataclasses import asdict
 from datetime import datetime, timedelta
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -107,6 +110,8 @@ class EmiasBot:
         self._next_mid = 1                       # счётчик id задач
         self._token_dead_notified = False        # чтобы не спамить о мёртвом токене
         self._network_down_count = 0             # подряд неудачных попыток из-за сети
+        self.missions_file = "missions.json"     # персистентность активных задач
+        self._load_state()
 
     # ---------- whitelist ----------
     def allowed(self, update: Update) -> bool:
@@ -211,6 +216,7 @@ class EmiasBot:
         cid = update.effective_chat.id
         self.states.pop(cid, None)
         self.missions.pop(cid, None)
+        self._save_state()
         await update.effective_message.reply_text("⏹ Остановлено. Все текущие задачи отменены.")
 
     def _token_status(self) -> str:
@@ -623,6 +629,7 @@ class EmiasBot:
         }
         self.missions.setdefault(cid, []).append(mission)
         self.states.pop(cid, None)
+        self._save_state()
 
         names = ", ".join(p["name"] for p in patients)
         dr = day_from.strftime("%d.%m") if day_from == day_to else f"{day_from.strftime('%d.%m')}–{day_to.strftime('%d.%m')}"
@@ -698,6 +705,86 @@ class EmiasBot:
             lst.remove(m)
         if not lst:
             self.missions.pop(cid, None)
+        self._save_state()
+
+    # ---------- персистентность миссий ----------
+    def _serialize_mission(self, m):
+        plan = None
+        if m.get("pending_plan"):
+            plan = [{
+                "patient_key": a["patient_key"],
+                "doctor": asdict(a["doctor"]),
+                "slot": asdict(a["slot"]),
+                "kind": a["kind"],
+                "appointment_id": a.get("appointment_id"),
+            } for a in m["pending_plan"]]
+        return {
+            "id": m["id"],
+            "patients": m["patients"],
+            "specialty": asdict(m["specialty"]),
+            "doctors": [asdict(d) for d in m["doctors"]],
+            "day_from": m["day_from"],
+            "day_to": m["day_to"],
+            "windows": [list(w) for w in m["windows"]],
+            "conflicts": m["conflicts"],
+            "shift_ids": m["shift_ids"],
+            "booked": {k: asdict(s) for k, s in m["booked"].items()},
+            "pending_plan": plan,
+        }
+
+    def _deserialize_mission(self, d):
+        plan = None
+        if d.get("pending_plan"):
+            plan = [{
+                "patient_key": a["patient_key"],
+                "doctor": Doctor(**a["doctor"]),
+                "slot": Slot(**a["slot"]),
+                "kind": a["kind"],
+                "appointment_id": a.get("appointment_id"),
+            } for a in d["pending_plan"]]
+        return {
+            "id": d["id"],
+            "patients": d["patients"],
+            "patient_map": {p["key"]: p for p in d["patients"]},
+            "specialty": Specialty(**d["specialty"]),
+            "doctors": [Doctor(**x) for x in d["doctors"]],
+            "day_from": d["day_from"],
+            "day_to": d["day_to"],
+            "windows": [tuple(w) for w in d["windows"]],
+            "conflicts": d["conflicts"],
+            "shift_ids": d["shift_ids"],
+            "booked": {k: Slot(**s) for k, s in d["booked"].items()},
+            "pending_plan": plan,
+        }
+
+    def _save_state(self):
+        try:
+            data = {
+                "missions": {str(cid): [self._serialize_mission(m) for m in ms]
+                             for cid, ms in self.missions.items()},
+                "next_mid": self._next_mid,
+            }
+            tmp = self.missions_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, self.missions_file)
+        except Exception:
+            log.exception("не удалось сохранить состояние миссий")
+
+    def _load_state(self):
+        try:
+            if not os.path.exists(self.missions_file):
+                return
+            with open(self.missions_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            for cid, ms in data.get("missions", {}).items():
+                self.missions[int(cid)] = [self._deserialize_mission(m) for m in ms]
+            self._next_mid = max(self._next_mid, int(data.get("next_mid", 1)))
+            if self.missions:
+                log.info("восстановлено миссий: %d",
+                         sum(len(ms) for ms in self.missions.values()))
+        except Exception:
+            log.exception("не удалось загрузить состояние миссий")
 
     async def _execute_or_confirm(self, ctx, cid, m, actions):
         if any(a["kind"] == "shift" for a in actions):
@@ -707,6 +794,7 @@ class EmiasBot:
 
     async def _ask_confirm_slot(self, ctx, cid, m, actions, note=None):
         m["pending_plan"] = actions
+        self._save_state()
         lines = []
         for a in actions:
             c = m["patient_map"][a["patient_key"]]
@@ -727,6 +815,7 @@ class EmiasBot:
                                           a.get("appointment_id"), dry))
             m["booked"][a["patient_key"]] = a["slot"]
         m["pending_plan"] = None
+        self._save_state()
         if set(m["booked"]) >= {p["key"] for p in m["patients"]}:
             self._remove_mission(cid, m)
             await ctx.bot.send_message(cid, "✅ Готово:\n" + "\n".join(f"• {r}" for r in results),
@@ -826,6 +915,7 @@ class EmiasBot:
         plan = m.get("pending_plan")
         if val != "yes" or not plan:
             m["pending_plan"] = None
+            self._save_state()
             await update.callback_query.edit_message_text("⏳ Продолжаю искать…")
             return
         m["pending_plan"] = None

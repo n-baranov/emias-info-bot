@@ -1,5 +1,6 @@
 config.json
 tokens.json
+missions.json
 acctok.txt
 .venv/
 __pycache__/
