@@ -106,6 +106,16 @@ class EmiasClient:
         self.token_dead = False
         return self._tokens
 
+    def set_tokens(self, tokens: dict):
+        """Сохранить готовые токены (получены из браузера после входа)."""
+        self._tokens = {
+            "access_token": tokens.get("access_token"),
+            "refresh_token": tokens.get("refresh_token"),
+            "id_token": tokens.get("id_token"),
+        }
+        self.store.save(self._tokens)
+        self.token_dead = False
+
     def refresh(self) -> dict:
         rt = self.refresh_token
         if not rt:

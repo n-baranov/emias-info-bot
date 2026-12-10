@@ -6,6 +6,7 @@ SMS-код запрашивается через колбэк sms_provider() -> 
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -108,6 +109,32 @@ def _collect_links(page) -> list[str]:
     return hrefs
 
 
+def _tokens_from_page(page) -> dict | None:
+    """Забирает токены из localStorage браузера (после того как sudir-web их обменял)."""
+    try:
+        raw = page.evaluate("localStorage.getItem('persist:sessionAuth')")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        p = json.loads(raw)
+    except Exception:
+        return None
+
+    def clean(k):
+        v = p.get(k)
+        try:
+            return json.loads(v)
+        except Exception:
+            return v
+
+    at, rt = clean("accessToken"), clean("refreshToken")
+    if at and rt:
+        return {"access_token": at, "refresh_token": rt, "id_token": clean("idToken")}
+    return None
+
+
 def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
                 dump_path: str | None = None, proxy: str | None = None,
                 challenge_provider=None) -> str:
@@ -159,11 +186,14 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
                     pass
 
         page.goto(SUDIR_AUTH_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_selector("input#login", timeout=30000)
+        # Если постоянный профиль запомнил аккаунт, mos.ru показывает только пароль
+        # (без поля логина). Ждём любое из полей и заполняем, что есть.
+        page.wait_for_selector("input#password, input#login", timeout=30000)
         page.wait_for_timeout(random.randint(500, 1200))
-        page.fill("input#login", "")
-        page.type("input#login", login, delay=random.randint(60, 120))
-        page.wait_for_timeout(random.randint(300, 700))
+        if page.locator("input#login").count() > 0:
+            page.fill("input#login", "")
+            page.type("input#login", login, delay=random.randint(60, 120))
+            page.wait_for_timeout(random.randint(300, 700))
         page.fill("input#password", "")
         page.type("input#password", password, delay=random.randint(60, 120))
         dump("filled")
@@ -178,12 +208,20 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
         page.wait_for_timeout(3000)
         dump("after_submit")
 
-        code = None
+        captured_code = None
         challenge_reported = False
         for _ in range(90):  # до ~90 c
             code = extract_code_from_url(page.url)
             if code:
-                break
+                captured_code = code
+            # браузер дошёл до приложения — забираем токены из localStorage
+            if "emias.info/app" in page.url:
+                tokens = _tokens_from_page(page)
+                if tokens:
+                    dump("tokens")
+                    ctx.close()
+                    log.info("токены получены из браузера")
+                    return {"tokens": tokens}
             sms_input = _find_sms_input(page)
             if sms_input is not None:
                 dump("sms_input_found")
@@ -219,11 +257,16 @@ def sudir_login(login: str, password: str, sms_provider, headless: bool = False,
             page.wait_for_timeout(1000)
 
         dump("after_sms")
-        code = code or extract_code_from_url(page.url)
+        # последняя попытка вытащить токены из приложения
+        if "emias.info/app" in page.url:
+            tokens = _tokens_from_page(page)
+            if tokens:
+                ctx.close()
+                return {"tokens": tokens}
         ctx.close()
-        if not code:
-            raise LoginError("не удалось получить authorization code (проверьте логин/пароль/код SMS)")
-        return code
+        if captured_code:
+            return {"code": captured_code}
+        raise LoginError("не удалось получить authorization code (проверьте логин/пароль/код SMS)")
 
 
 if __name__ == "__main__":
@@ -233,5 +276,5 @@ if __name__ == "__main__":
     lg = sys.argv[1]
     pw = sys.argv[2]
     dump = sys.argv[3] if len(sys.argv) > 3 else "/tmp/emias_login_dump.html"
-    code = sudir_login(lg, pw, sms_provider=lambda: input("SMS code: "), dump_path=dump)
-    print("CODE:", code)
+    res = sudir_login(lg, pw, sms_provider=lambda: input("SMS code: "), dump_path=dump)
+    print("RESULT:", "tokens" if res.get("tokens") else "code")

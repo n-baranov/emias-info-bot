@@ -60,14 +60,17 @@ class LoginManager:
 
     def _run(self):
         try:
-            code = sudir_login(
+            res = sudir_login(
                 self.phone, self.password,
                 sms_provider=lambda: self._sms.get(),
                 proxy=self.config.get("proxy"),
                 dump_path="/tmp/emias_login_dump.html",
                 challenge_provider=self._challenge_provider,
             )
-            self.client.exchange_code(code)
+            if res.get("tokens"):
+                self.client.set_tokens(res["tokens"])
+            else:
+                self.client.exchange_code(res["code"])
             self.events.put("✅ Вход в ЕМИАС выполнен. Нажмите /start, чтобы записаться.")
             log.info("логин в ЕМИАС выполнен")
         except Exception as e:
